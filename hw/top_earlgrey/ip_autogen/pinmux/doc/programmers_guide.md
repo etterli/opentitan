@@ -86,11 +86,14 @@ The rationale for this is that it may not be desirable to disable sleep behavior
 
 ## Wakeup Features
 
-The `pinmux` contains eight wakeup detectors.
+The `pinmux` contains a configurable number of wakeup detectors (`n_wkup_detect`).
 These detectors can be individually enabled and disabled regardless of the sleep state.
 This ensures that SW can set them up before and disable them after sleep in order to ensure that no events are missed during sleep entry and exit.
 
 For more information on the patterns supported by the wakeup detectors, see [wakeup detectors](theory_of_operation.md#wakeup-detectors).
+
+Which pads, or rather MIOs / DIOs, are observable is defined via IP-template parameters (`mio_pad_wakeup` / `dio_pad_wakeup`) respectively by the top's pinmux configuration (see the top's hjson file).
+Selecting an index / pad which is not wakeup capable is still possible but the detector will see a constant 0 signal.
 
 A typical programming sequence for the wakeup detectors looks as follows:
 
