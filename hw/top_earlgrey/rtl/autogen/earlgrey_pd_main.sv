@@ -2102,6 +2102,7 @@ module earlgrey_pd_main #(
 
 
     // Inter-module signals
+    .lc_boundary_scan_en_i(lc_ctrl_lc_dft_en),
     .p2s_i(pinmux_p2s_i),
     .s2p_o(pinmux_s2p_o),
 
