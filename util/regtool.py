@@ -10,6 +10,7 @@ import logging as log
 import re
 import sys
 from pathlib import Path
+from typing import List, Optional, Tuple
 
 from reggen import (
     gen_cfg_md, gen_cheader, gen_dv, gen_fpv, gen_md, gen_html, gen_json, gen_lint_top, gen_rtl,
@@ -30,7 +31,148 @@ USAGE = '''
 '''
 
 
-def main():
+def parse_block(args: argparse.Namespace,
+                params: List[Tuple[str, str]]) -> Tuple[str, IpBlock]:
+    """Read the input and parse it, return the source text and the IpBlock."""
+    srcfull = args.input.read()
+
+    try:
+        obj = IpBlock.from_text(srcfull, params, args.input.name, args.node)
+    except ValueError as err:
+        log.error(str(err))
+        sys.exit(1)
+
+    # Parse and validate alias register definitions (this ensures that the
+    # structure of the original register node and the alias register file is
+    # identical).
+    if args.alias is not None:
+        try:
+            obj.alias_from_path(args.scrub, args.alias)
+        except ValueError as err:
+            log.error(str(err))
+            sys.exit(1)
+    else:
+        if args.scrub:
+            raise ValueError('The --scrub argument is only meaningful in '
+                             'combination with the --alias argument')
+
+    return srcfull, obj
+
+
+def gen_to_outfile(args: argparse.Namespace, fmt: str,
+                   params: List[Tuple[str, str]]) -> Optional[int]:
+    """Generate a format that writes a single file (stdout by default)."""
+    if args.outdir is not None:
+        log.error('The {} format expects an output file, '
+                  'not an output directory.'.format(fmt))
+        sys.exit(1)
+
+    outfile = args.outfile
+
+    # Extract version stamp from file
+    version_stamp = version_file.VersionInformation(args.version_stamp)
+
+    if fmt == 'doc':
+        with outfile:
+            gen_selfdoc.document(outfile)
+        sys.exit(0)
+
+    srcfull, obj = parse_block(args, params)
+
+    if args.novalidate:
+        with outfile:
+            gen_json.gen_json(obj, outfile, fmt)
+            outfile.write('\n')
+        return None
+
+    src_lic = None
+    src_copy = ''
+    found_spdx = None
+    found_lunder = None
+    copy = re.compile(r'.*(copyright.*)|(.*\(c\).*)', re.IGNORECASE)
+    # REUSE-IgnoreStart
+    spdx = re.compile(r'.*(SPDX-License-Identifier:.+)')
+    # REUSE-IgnoreEnd
+    lunder = re.compile(r'.*(Licensed under.+)', re.IGNORECASE)
+    for line in srcfull.splitlines():
+        mat = copy.match(line)
+        if mat is not None:
+            src_copy += mat.group(1)
+        mat = spdx.match(line)
+        if mat is not None:
+            found_spdx = mat.group(1)
+        mat = lunder.match(line)
+        if mat is not None:
+            found_lunder = mat.group(1)
+    if found_lunder:
+        src_lic = found_lunder
+    if found_spdx:
+        src_lic = found_spdx if src_lic is None else src_lic + '\n' + found_spdx
+
+    with outfile:
+        if fmt == 'registers':
+            return gen_md.gen_md(obj, outfile)
+        elif fmt == 'interfaces':
+            # Assumes the registers will be in a file called `registers.md`
+            # and within the same location as the output's destination.
+            # Exposing this as an option would nice to do.
+            gen_cfg_md.gen_cfg_md(obj, outfile, "registers.md")
+            return None
+        elif fmt == 'doc_html_old':
+            return gen_html.gen_html(obj, outfile)
+        elif fmt == 'cdh':
+            return gen_cheader.gen_cdefines(obj, outfile, src_lic,
+                                            src_copy)
+        elif fmt == 'rs':
+            return gen_rust.gen_rust(obj, outfile, src_lic, src_copy)
+        elif fmt == 'trs':
+            return gen_tock.gen_tock(obj, outfile, args.input.name, src_lic,
+                                     src_copy, version_stamp)
+        elif fmt == 'systemrdl':
+            return systemrdl_exporter.SystemrdlExporter(obj).export(outfile)
+        else:
+            gen_json.gen_json(obj, outfile, fmt)
+            return None
+
+
+def gen_to_outdir(args: argparse.Namespace, fmt: str, dirspec: str,
+                  params: List[Tuple[str, str]]) -> int:
+    """Generate a format that writes to an output directory."""
+    infile = args.input
+    if args.outfile is not sys.stdout:
+        log.error('The {} format expects an output directory, '
+                  'not an output file.'.format(fmt))
+        sys.exit(1)
+
+    if args.outdir is not None:
+        outdir = args.outdir
+    elif infile is not sys.stdin:
+        outdir = str(Path(infile.name).parents[1].joinpath(dirspec))
+    else:
+        # We're using sys.stdin, so can't infer an output directory name
+        log.error(
+            'The {} format writes to an output directory, which '
+            'cannot be inferred automatically if the input comes '
+            'from stdin. Use --outdir to specify it manually.'.format(
+                fmt))
+        sys.exit(1)
+
+    _, obj = parse_block(args, params)
+
+    if fmt == 'rtl':
+        return gen_rtl.gen_rtl(obj, outdir)
+    if fmt == 'sec_cm_testplan':
+        return gen_sec_cm_testplan.gen_sec_cm_testplan(obj, outdir)
+    if fmt == 'lint_top':
+        return gen_lint_top.gen_lint_top(obj, outdir)
+    if fmt == 'dv':
+        return gen_dv.gen_dv(obj, args.dv_base_names, outdir)
+    if fmt == 'fpv':
+        return gen_fpv.gen_fpv(obj, outdir)
+    raise ValueError('No generator for the {} format.'.format(fmt))
+
+
+def main() -> Optional[int]:
     verbose = 0
 
     parser = argparse.ArgumentParser(
@@ -207,8 +349,6 @@ def main():
                   'not with the {} format.'.format(fmt))
         sys.exit(1)
 
-    infile = args.input
-
     # Split parameters into key=value pairs.
     raw_params = args.param.split(';') if args.param else []
     params = []
@@ -220,129 +360,9 @@ def main():
                              'param=value.'.format(idx, raw_param))
         params.append((tokens[0], tokens[1]))
 
-    # Define either outfile or outdir (but not both), depending on the output
-    # format.
-    outfile = None
-    outdir = None
     if dirspec is None:
-        if args.outdir is not None:
-            log.error('The {} format expects an output file, '
-                      'not an output directory.'.format(fmt))
-            sys.exit(1)
-
-        outfile = args.outfile
-    else:
-        if args.outfile is not sys.stdout:
-            log.error('The {} format expects an output directory, '
-                      'not an output file.'.format(fmt))
-            sys.exit(1)
-
-        if args.outdir is not None:
-            outdir = args.outdir
-        elif infile is not sys.stdin:
-            outdir = str(Path(infile.name).parents[1].joinpath(dirspec))
-        else:
-            # We're using sys.stdin, so can't infer an output directory name
-            log.error(
-                'The {} format writes to an output directory, which '
-                'cannot be inferred automatically if the input comes '
-                'from stdin. Use --outdir to specify it manually.'.format(
-                    fmt))
-            sys.exit(1)
-
-    # Extract version stamp from file
-    version_stamp = version_file.VersionInformation(args.version_stamp)
-
-    if fmt == 'doc':
-        with outfile:
-            gen_selfdoc.document(outfile)
-        exit(0)
-
-    srcfull = infile.read()
-
-    try:
-        obj = IpBlock.from_text(srcfull, params, infile.name, args.node)
-    except ValueError as err:
-        log.error(str(err))
-        exit(1)
-
-    # Parse and validate alias register definitions (this ensures that the
-    # structure of the original register node and the alias register file is
-    # identical).
-    if args.alias is not None:
-        try:
-            obj.alias_from_path(args.scrub, args.alias)
-        except ValueError as err:
-            log.error(str(err))
-            exit(1)
-    else:
-        if args.scrub:
-            raise ValueError('The --scrub argument is only meaningful in '
-                             'combination with the --alias argument')
-
-    if args.novalidate:
-        with outfile:
-            gen_json.gen_json(obj, outfile, fmt)
-            outfile.write('\n')
-    else:
-        if fmt == 'rtl':
-            return gen_rtl.gen_rtl(obj, outdir)
-        if fmt == 'sec_cm_testplan':
-            return gen_sec_cm_testplan.gen_sec_cm_testplan(obj, outdir)
-        if fmt == 'lint_top':
-            return gen_lint_top.gen_lint_top(obj, outdir)
-        if fmt == 'dv':
-            return gen_dv.gen_dv(obj, args.dv_base_names, outdir)
-        if fmt == 'fpv':
-            return gen_fpv.gen_fpv(obj, outdir)
-        src_lic = None
-        src_copy = ''
-        found_spdx = None
-        found_lunder = None
-        copy = re.compile(r'.*(copyright.*)|(.*\(c\).*)', re.IGNORECASE)
-        # REUSE-IgnoreStart
-        spdx = re.compile(r'.*(SPDX-License-Identifier:.+)')
-        # REUSE-IgnoreEnd
-        lunder = re.compile(r'.*(Licensed under.+)', re.IGNORECASE)
-        for line in srcfull.splitlines():
-            mat = copy.match(line)
-            if mat is not None:
-                src_copy += mat.group(1)
-            mat = spdx.match(line)
-            if mat is not None:
-                found_spdx = mat.group(1)
-            mat = lunder.match(line)
-            if mat is not None:
-                found_lunder = mat.group(1)
-        if found_lunder:
-            src_lic = found_lunder
-        if found_spdx:
-            src_lic = found_spdx if src_lic is None else src_lic + '\n' + found_spdx
-
-        with outfile:
-            if fmt == 'registers':
-                return gen_md.gen_md(obj, outfile)
-            elif fmt == 'interfaces':
-                # Assumes the registers will be in a file called `registers.md`
-                # and within the same location as the output's destination.
-                # Exposing this as an option would nice to do.
-                return gen_cfg_md.gen_cfg_md(obj, outfile, "registers.md")
-            elif fmt == 'doc_html_old':
-                return gen_html.gen_html(obj, outfile)
-            elif fmt == 'cdh':
-                return gen_cheader.gen_cdefines(obj, outfile, src_lic,
-                                                src_copy)
-            elif fmt == 'rs':
-                return gen_rust.gen_rust(obj, outfile, src_lic, src_copy)
-            elif fmt == 'trs':
-                return gen_tock.gen_tock(obj, outfile, infile.name, src_lic,
-                                         src_copy, version_stamp)
-            elif fmt == 'systemrdl':
-                return systemrdl_exporter.SystemrdlExporter(obj).export(outfile)
-            else:
-                return gen_json.gen_json(obj, outfile, fmt)
-
-            outfile.write('\n')
+        return gen_to_outfile(args, fmt, params)
+    return gen_to_outdir(args, fmt, dirspec, params)
 
 
 if __name__ == '__main__':
