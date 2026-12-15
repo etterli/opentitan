@@ -21,7 +21,11 @@ from reggen.ip_block import IpBlock
 
 import version_file
 
-DESC = """regtool, generate register info from Hjson source"""
+DESC = """regtool, generate register info from Hjson source
+
+The directory formats (-r, -s, -f, --sec-cm-testplan, --lint-top) can be
+combined in one call. Each output goes to the directory given with its
+--outdir-<format> option or to its default directory."""
 
 USAGE = '''
   regtool [options]
@@ -135,45 +139,78 @@ def gen_to_outfile(args: argparse.Namespace, fmt: str,
             return None
 
 
-def gen_to_outdir(args: argparse.Namespace, fmt: str, dirspec: str,
-                  params: List[Tuple[str, str]]) -> int:
-    """Generate a format that writes to an output directory."""
+def gen_to_outdirs(args: argparse.Namespace, formats: List[Tuple[str, str]],
+                   params: List[Tuple[str, str]]) -> int:
+    """Generate formats that write to an output directory, each to its own."""
     infile = args.input
+    names = ', '.join(fmt for fmt, _ in formats)
     if args.outfile is not sys.stdout:
-        log.error('The {} format expects an output directory, '
-                  'not an output file.'.format(fmt))
+        log.error('The directory formats ({}) write to an output directory, '
+                  'not to an output file.'.format(names))
         sys.exit(1)
 
-    if args.outdir is not None:
-        outdir = args.outdir
-    elif infile is not sys.stdin:
-        outdir = str(Path(infile.name).parents[1].joinpath(dirspec))
-    else:
-        # We're using sys.stdin, so can't infer an output directory name
-        log.error(
-            'The {} format writes to an output directory, which '
-            'cannot be inferred automatically if the input comes '
-            'from stdin. Use --outdir to specify it manually.'.format(
-                fmt))
-        sys.exit(1)
+    outdirs = {}
+    for fmt, dirspec in formats:
+        fmt_outdir = getattr(args, 'outdir_' + fmt)
+        if args.outdir is not None:
+            outdirs[fmt] = args.outdir
+        elif fmt_outdir is not None:
+            outdirs[fmt] = fmt_outdir
+        elif infile is not sys.stdin:
+            outdirs[fmt] = str(Path(infile.name).parents[1].joinpath(dirspec))
+        else:
+            # We're using sys.stdin, so can't infer an output directory name.
+            # --outdir is only accepted for a single format.
+            opts = '--outdir-' + fmt.replace('_', '-')
+            if len(formats) == 1:
+                opts = '--outdir or ' + opts
+            log.error(
+                'The {} format writes to an output directory, which '
+                'cannot be inferred automatically if the input comes '
+                'from stdin. Use {} to specify it manually.'.format(fmt, opts))
+            sys.exit(1)
 
     _, obj = parse_block(args, params)
 
-    if fmt == 'rtl':
-        return gen_rtl.gen_rtl(obj, outdir)
-    if fmt == 'sec_cm_testplan':
-        return gen_sec_cm_testplan.gen_sec_cm_testplan(obj, outdir)
-    if fmt == 'lint_top':
-        return gen_lint_top.gen_lint_top(obj, outdir)
-    if fmt == 'dv':
-        return gen_dv.gen_dv(obj, args.dv_base_names, outdir)
-    if fmt == 'fpv':
-        return gen_fpv.gen_fpv(obj, outdir)
-    raise ValueError('No generator for the {} format.'.format(fmt))
+    for fmt, outdir in outdirs.items():
+        if fmt == 'rtl':
+            rc = gen_rtl.gen_rtl(obj, outdir)
+        elif fmt == 'sec_cm_testplan':
+            rc = gen_sec_cm_testplan.gen_sec_cm_testplan(obj, outdir)
+        elif fmt == 'lint_top':
+            rc = gen_lint_top.gen_lint_top(obj, outdir)
+        elif fmt == 'dv':
+            rc = gen_dv.gen_dv(obj, args.dv_base_names, outdir)
+        elif fmt == 'fpv':
+            rc = gen_fpv.gen_fpv(obj, outdir)
+        else:
+            raise ValueError('No generator for the {} format.'.format(fmt))
+        # Stop at the first failing format, the remaining ones are not
+        # generated.
+        if rc != 0:
+            return rc
+    return 0
 
 
 def main() -> Optional[int]:
     verbose = 0
+
+    # Entries are pairs of the form (arg, (fmt, dirspec)).
+    #
+    # arg is the name of the argument that selects the format. fmt is the
+    # name of the format. dirspec is None if the output is a single file; if
+    # the output needs a directory, it is a default path relative to the source
+    # file (used when neither --outdir nor --outdir-<format> is given).
+    arg_to_format = [('j', ('json', None)), ('c', ('compact', None)),
+                     ('d', ('registers', None)), ('doc', ('doc', None)),
+                     ('r', ('rtl', 'rtl')), ('s', ('dv', 'dv')),
+                     ('f', ('fpv', 'fpv/vip')), ('cdefines', ('cdh', None)),
+                     ('sec_cm_testplan', ('sec_cm_testplan', 'data')),
+                     ('lint_top', ('lint_top', 'lint')),
+                     ('rust', ('rs', None)), ('tock', ('trs', None)),
+                     ('interfaces', ('interfaces', None)),
+                     ('systemrdl', ('systemrdl', None)),
+                     ('doc_html_old', ('doc_html_old', None))]
 
     parser = argparse.ArgumentParser(
         prog="regtool",
@@ -243,9 +280,15 @@ def main() -> Optional[int]:
                         help='Output as FPV CSR rw assertion module')
     parser.add_argument('--outdir',
                         '-t',
-                        help='Target directory for generated files. If blank, the tool '
-                        'uses a default per format, e.g. ../rtl for -r and ../lint for '
-                        '--lint-top.')
+                        help='Target directory if only one directory format is selected. If '
+                        'blank, the tool uses a default per format, e.g. ../rtl for -r and '
+                        '../lint for --lint-top.')
+    for arg_name, (fmt, dirspec) in arg_to_format:
+        if dirspec is not None:
+            flag = '-' + arg_name if len(arg_name) == 1 else '--' + arg_name.replace('_', '-')
+            parser.add_argument('--outdir-' + fmt.replace('_', '-'),
+                                help='Target directory for {}; tool uses ../{} if '
+                                'blank.'.format(flag, dirspec))
     parser.add_argument(
         '--dv-base-names',
         nargs="+",
@@ -316,38 +359,39 @@ def main() -> Optional[int]:
     else:
         log.basicConfig(format=log_format)
 
-    # Entries are triples of the form (arg, (fmt, dirspec)).
-    #
-    # arg is the name of the argument that selects the format. fmt is the
-    # name of the format. dirspec is None if the output is a single file; if
-    # the output needs a directory, it is a default path relative to the source
-    # file (used when --outdir is not given).
-    arg_to_format = [('j', ('json', None)), ('c', ('compact', None)),
-                     ('d', ('registers', None)), ('doc', ('doc', None)),
-                     ('r', ('rtl', 'rtl')), ('s', ('dv', 'dv')),
-                     ('f', ('fpv', 'fpv/vip')), ('cdefines', ('cdh', None)),
-                     ('sec_cm_testplan', ('sec_cm_testplan', 'data')),
-                     ('lint_top', ('lint_top', 'lint')),
-                     ('rust', ('rs', None)), ('tock', ('trs', None)),
-                     ('interfaces', ('interfaces', None)),
-                     ('systemrdl', ('systemrdl', None)),
-                     ('doc_html_old', ('doc_html_old', None))]
-    fmt = None
-    dirspec = None
-    for arg_name, spec in arg_to_format:
-        if getattr(args, arg_name):
-            if fmt is not None:
-                log.error('Multiple output formats specified on '
-                          'command line ({} and {}).'.format(fmt, spec[0]))
-                sys.exit(1)
-            fmt, dirspec = spec
-    if fmt is None:
-        fmt = 'hjson'
-
-    if args.novalidate and fmt not in ('hjson', 'json', 'compact'):
-        log.error('--novalidate only works with the JSON output formats, '
-                  'not with the {} format.'.format(fmt))
+    formats = [spec for arg_name, spec in arg_to_format if getattr(args, arg_name)]
+    dir_formats = [(fmt, dirspec) for fmt, dirspec in formats if dirspec is not None]
+    # Only directory formats can be combined in one call. Each of them needs its
+    # own destination, so --outdir is only accepted for a single format.
+    if len(formats) > 1 and len(dir_formats) != len(formats):
+        log.error('Multiple output formats specified on command line ({}). '
+                  'Only the directory formats ({}) can be combined.'.format(
+                      ', '.join(fmt for fmt, _ in formats),
+                      ', '.join(fmt for _, (fmt, dirspec) in arg_to_format if dirspec)))
         sys.exit(1)
+    for fmt, _ in formats:
+        if args.novalidate and fmt not in ('hjson', 'json', 'compact'):
+            log.error('--novalidate only works with the JSON output formats, '
+                      'not with the {} format.'.format(fmt))
+            sys.exit(1)
+    if len(dir_formats) > 1 and args.outdir is not None:
+        log.error('--outdir cannot be used with several output formats ({}), '
+                  'use --outdir-<format> instead.'.format(
+                      ', '.join(fmt for fmt, _ in dir_formats)))
+        sys.exit(1)
+
+    # A per-format target directory must belong to a selected format.
+    selected = [fmt for fmt, _ in formats]
+    for _, (fmt, dirspec) in arg_to_format:
+        if dirspec is None or getattr(args, 'outdir_' + fmt) is None:
+            continue
+        opt = '--outdir-' + fmt.replace('_', '-')
+        if fmt not in selected:
+            log.error('{} is given, but the {} format is not selected.'.format(opt, fmt))
+            sys.exit(1)
+        if args.outdir is not None:
+            log.error('Use either --outdir or {}, not both.'.format(opt))
+            sys.exit(1)
 
     # Split parameters into key=value pairs.
     raw_params = args.param.split(';') if args.param else []
@@ -360,9 +404,10 @@ def main() -> Optional[int]:
                              'param=value.'.format(idx, raw_param))
         params.append((tokens[0], tokens[1]))
 
-    if dirspec is None:
-        return gen_to_outfile(args, fmt, params)
-    return gen_to_outdir(args, fmt, dirspec, params)
+    if dir_formats:
+        return gen_to_outdirs(args, dir_formats, params)
+    fmt = formats[0][0] if formats else 'hjson'
+    return gen_to_outfile(args, fmt, params)
 
 
 if __name__ == '__main__':

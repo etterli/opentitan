@@ -50,6 +50,21 @@ $ ls /tmp/rtl
     uart_reg_pkg.sv   uart_reg_top.sv
 ```
 
+Several formats that write to a directory can be generated in one call.
+Each of them takes its own target directory with `--outdir-<format>`:
+
+```console
+$ cd $REPO_TOP/util
+$ mkdir /tmp/rtl /tmp/data
+$ ./regtool.py -r --outdir-rtl /tmp/rtl \
+    --sec-cm-testplan --outdir-sec-cm-testplan /tmp/data ../hw/ip/uart/data/uart.hjson
+$ ls /tmp/rtl /tmp/data
+/tmp/data:
+    uart_sec_cm_testplan.hjson
+/tmp/rtl:
+    uart_reg_pkg.sv   uart_reg_top.sv
+```
+
 The following shows an example of how to generate a DV UVM class from
 a register description:
 
