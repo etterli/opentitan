@@ -86,17 +86,19 @@ all: $(ips_reg) $(tops_gen) cmdgen
 
 regs: $(ips_reg)
 
-blk-gen-script = $(PRJ_DIR)/hw/ip/$*/util/$*_gen.py
-blk-hjson      = $(PRJ_DIR)/hw/ip/$*/$(dir_hjson)/$*.hjson
+blk-dir        = $(PRJ_DIR)/hw/ip/$*
+blk-gen-script = $(blk-dir)/util/$*_gen.py
+blk-hjson      = $(blk-dir)/$(dir_hjson)/$*.hjson
 
 # If the ip has a local generation script, run it first. This will
 # require all blocks to use a consistent naming. This should be hooked
 # into ipgen (see #5636) for completeness.
 $(ips_reg): %_reg:
 	$(if $(wildcard $(blk-gen-script)),$(blk-gen-script))
-	${PRJ_DIR}/util/regtool.py ${toolflags} -r $(blk-hjson)
-	${PRJ_DIR}/util/regtool.py --sec-cm-testplan $(blk-hjson)
-	${PRJ_DIR}/util/regtool.py --lint-top $(blk-hjson)
+	${PRJ_DIR}/util/regtool.py ${toolflags} \
+	  -r --outdir-rtl $(blk-dir)/rtl \
+	  --sec-cm-testplan --outdir-sec-cm-testplan $(blk-dir)/$(dir_hjson) \
+	  --lint-top --outdir-lint-top $(blk-dir)/lint $(blk-hjson)
 
 top_hjson = $(PRJ_DIR)/hw/$*/$(dir_hjson)/$*.hjson
 top_seed_hjson = $(PRJ_DIR)/hw/$*/$(dir_hjson)/$*_seed.$(SEED_MODE).hjson
